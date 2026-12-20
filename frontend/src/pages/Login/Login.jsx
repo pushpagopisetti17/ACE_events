@@ -11,6 +11,7 @@ import { loginUser } from "../../services/authApi";
 
 // 24 EBMS Accounts arranged in strict alphabetical order (A-Z)
 const DUAL_ROLE_USERNAMES = [
+    "charishma_ganta",
     "latchipathula_gopalakrishna_saketh",
     "gopisetti_pushpa_latha_naga_lakshmi_devi",
     "sathvik_namburi",
@@ -23,7 +24,7 @@ const EBMS_MEMBERS = [
     { name: "Baddireddy Hari Charan", username: "baddireddy_hari_charan" },
     { name: "Bandi Saravan Rahul", username: "bandi_saravan_rahul" },
     { name: "Bandreddi Siva Shankar", username: "bandreddi_siva_shankar" },
-    { name: "Charishma Ganta", username: "charishma_ganta" },
+    { name: "Charishma Ganta (Admin / Scanner)", username: "charishma_ganta" },
     { name: "Chavali Krishna Kumari", username: "chavali_krishna_kumari" },
     { name: "Chintha Abhinav Reddy", username: "chintha_abhinav_reddy" },
     { name: "Gopisetti Pushpa Latha Naga Lakshmi Devi (Admin / Scanner)", username: "gopisetti_pushpa_latha_naga_lakshmi_devi" },
