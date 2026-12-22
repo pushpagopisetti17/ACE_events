@@ -3,9 +3,14 @@ import express from "express";
 import {
     initializeCheckIn,
     getEventCheckIns,
+    getEventCheckInStats,
     getParticipantQr,
     scanCheckIn,
     manualCheckIn,
+    searchAcmMember,
+    verifyAcmCheckIn,
+    searchNonAcmMember,
+    verifyNonAcmCheckIn,
 } from "../controllers/checkInController.js";
 
 import dataUpload from "../middleware/dataUploadMiddleware.js";
@@ -23,34 +28,9 @@ const router = express.Router();
 
 
 // ============================================
-// ADMIN ONLY
-// ============================================
-
-router.post(
-    "/:eventId/initialize",
-    protect,
-    adminOnly,
-    dataUpload.single("file"),
-    initializeCheckIn
-);
-
-router.get(
-    "/:eventId",
-    protect,
-    adminOnly,
-    getEventCheckIns
-);
-
-router.get(
-    "/:eventId/qr/:participantId",
-    protect,
-    adminOnly,
-    getParticipantQr
-);
-
-
-// ============================================
-// ADMIN + SCANNER
+// ADMIN + SCANNER (Static routes MUST be declared BEFORE /:eventId
+// so Express never routes "/acm-search" or "/evolvex-non-acm-search"
+// into getEventCheckIns and trigger Cast to ObjectId errors.)
 // ============================================
 
 router.post(
@@ -65,6 +45,68 @@ router.post(
     protect,
     scannerAccess,
     manualCheckIn
+);
+
+router.get(
+    "/acm-search",
+    protect,
+    scannerAccess,
+    searchAcmMember
+);
+
+router.post(
+    "/verify-acm",
+    protect,
+    scannerAccess,
+    verifyAcmCheckIn
+);
+
+router.get(
+    "/evolvex-non-acm-search",
+    protect,
+    scannerAccess,
+    searchNonAcmMember
+);
+
+router.post(
+    "/verify-evolvex-non-acm",
+    protect,
+    scannerAccess,
+    verifyNonAcmCheckIn
+);
+
+router.get(
+    "/:eventId/stats",
+    protect,
+    scannerAccess,
+    getEventCheckInStats
+);
+
+
+// ============================================
+// ADMIN ONLY
+// ============================================
+
+router.post(
+    "/:eventId/initialize",
+    protect,
+    adminOnly,
+    dataUpload.single("file"),
+    initializeCheckIn
+);
+
+router.get(
+    "/:eventId/qr/:participantId",
+    protect,
+    adminOnly,
+    getParticipantQr
+);
+
+router.get(
+    "/:eventId",
+    protect,
+    adminOnly,
+    getEventCheckIns
 );
 
 

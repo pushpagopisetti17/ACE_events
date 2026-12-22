@@ -73,9 +73,32 @@ const findField = (record, aliases) => {
 // Normalize people from any source
 // --------------------------------------------------
 
+const PLACEHOLDER_ACE_IDS = new Set([
+    "",
+    "NULL",
+    "UNDEFINED",
+    "N/A",
+    "NA",
+    "NONE",
+    "NIL",
+    "-",
+    "--",
+    "NO",
+    "FALSE",
+]);
+
+const normalizeAceIdValue = (raw = "") => {
+    const cleaned = String(raw || "")
+        .trim()
+        .replace(/\s+/g, "")
+        .toUpperCase();
+    return PLACEHOLDER_ACE_IDS.has(cleaned) ? "" : cleaned;
+};
+
 export const normalizePeople = (records = []) => {
 
-    const seen = new Set();
+    const byEmailIndex = new Map();
+    const byAceIdIndex = new Map();
 
     const people = [];
 
@@ -94,7 +117,7 @@ export const normalizePeople = (records = []) => {
         const email = findField(
             record,
             UNIFIED_HEADER_ALIASES.email
-        ).toLowerCase();
+        ).trim().toLowerCase();
 
         const branch = findField(
             record,
@@ -106,52 +129,59 @@ export const normalizePeople = (records = []) => {
             UNIFIED_HEADER_ALIASES.emailStatus
         );
 
+        const normalizedAceId = normalizeAceIdValue(aceId);
 
         // ------------------------------------------
-        // Ignore invalid or duplicate emails
+        // Ignore rows without a valid email
         // ------------------------------------------
 
-        if (
-            !email ||
-            !isValidEmail(email) ||
-            seen.has(email)
-        ) {
+        if (!email || !isValidEmail(email)) {
             continue;
         }
 
-        seen.add(email);
-
-
         // ------------------------------------------
-        // Universal participant identity (Check-In).
-        //
-        // ACE member (ACE ID present):
-        //     participantId = ACE ID
-        //     memberType = "ace"
-        //
-        // Non-ACE member (no ACE ID):
-        //     participantId = normalized email
-        //     memberType = "non-ace"
-        //
-        // ACE IDs are normalized to uppercase here so they match
-        // however a staff member types them during manual check-in
-        // (see checkInService.processManualCheckIn, which applies the
-        // same uppercase normalization to its input before querying —
-        // both must stay in sync or manual check-in silently fails on
-        // any case mismatch).
+        // Deduplicate & merge:
+        //   1. ACM ID is the primary identity for ACM members.
+        //   2. If same ACM ID reappears (even with different email),
+        //      reuse the existing ACM entry (fill missing metadata only).
+        //   3. If same email appeared earlier without an ACM ID and now
+        //      provides one, upgrade that entry in place to "ace" so the
+        //      same ACM member is never duplicated or left as "non-ace".
         // ------------------------------------------
 
-        const normalizedAceId = String(aceId || "").trim().toUpperCase();
+        if (normalizedAceId && byAceIdIndex.has(normalizedAceId)) {
+            const existing = people[byAceIdIndex.get(normalizedAceId)];
+            if (name && (!existing.name || existing.name === existing.email.split("@")[0])) {
+                existing.name = name;
+            }
+            if (branch && !existing.branch) {
+                existing.branch = branch;
+            }
+            continue;
+        }
+
+        if (byEmailIndex.has(email)) {
+            const idx = byEmailIndex.get(email);
+            const existing = people[idx];
+            if (normalizedAceId && existing.memberType !== "ace") {
+                existing.participantId = normalizedAceId;
+                existing.aceId = normalizedAceId;
+                existing.memberType = "ace";
+                byAceIdIndex.set(normalizedAceId, idx);
+            }
+            if (name && (!existing.name || existing.name === existing.email.split("@")[0])) {
+                existing.name = name;
+            }
+            if (branch && !existing.branch) {
+                existing.branch = branch;
+            }
+            continue;
+        }
 
         const memberType = normalizedAceId ? "ace" : "non-ace";
-
         const participantId = normalizedAceId ? normalizedAceId : email;
 
-
-        // ------------------------------------------
-        // Store normalized participant
-        // ------------------------------------------
-
+        const idx = people.length;
         people.push({
             participantId,
 
@@ -169,6 +199,11 @@ export const normalizePeople = (records = []) => {
 
             rowNumber: record.rowNumber,
         });
+
+        byEmailIndex.set(email, idx);
+        if (normalizedAceId) {
+            byAceIdIndex.set(normalizedAceId, idx);
+        }
     }
 
     return people;
@@ -249,16 +284,79 @@ export const getRecipients = async ({
     const resolvedSource =
         source || "googleForm";
 
-    // Handle checkIn participants source
+    // Handle checkIn participants source (deduplicated by ACM ID / registration ID / email)
     if (resolvedSource === "checkIn" || resolvedSource === "checkInParticipants" || resolvedSource === "checkin") {
         const CheckIn = (await import("../models/CheckIn.js")).default;
-        const checkIns = await CheckIn.find({ eventId: event._id }).sort({ name: 1 });
+        const checkIns = await CheckIn.find({ eventId: event._id }).sort({ name: 1, createdAt: 1 });
         if (!checkIns.length) {
             throw new Error("Check-In participants are not initialized for this event.");
         }
-        return checkIns.map((doc, index) => ({
-            participantId: doc.participantId,
-            aceId: doc.aceId || null,
+
+        // Union-find grouping so any legacy duplicate (e.g. an ACM member stored once
+        // as "ace" with ACM ID and once as "non-ace" with email) resolves to ONE unique entry,
+        // always retaining the authoritative "ace" record when present.
+        const n = checkIns.length;
+        const parent = Array.from({ length: n }, (_, i) => i);
+        const find = (x) => {
+            while (parent[x] !== x) {
+                parent[x] = parent[parent[x]];
+                x = parent[x];
+            }
+            return x;
+        };
+        const union = (a, b) => {
+            const ra = find(a);
+            const rb = find(b);
+            if (ra !== rb) parent[ra] = rb;
+        };
+
+        const byKey = new Map();
+        const link = (key, idx) => {
+            if (!key) return;
+            if (byKey.has(key)) union(byKey.get(key), idx);
+            else byKey.set(key, idx);
+        };
+
+        for (let i = 0; i < n; i++) {
+            const doc = checkIns[i];
+            const normAceId = normalizeAceIdValue(doc.aceId);
+            const normPid = String(doc.participantId || "").trim();
+            const normEmail = String(doc.email || "").trim().toLowerCase();
+
+            if (normAceId) {
+                link(`ace:${normAceId}`, i);
+            } else if (doc.memberType === "ace" && normPid && !normPid.includes("@")) {
+                link(`ace:${normPid.replace(/\s+/g, "").toUpperCase()}`, i);
+            } else if (normPid && !normPid.includes("@")) {
+                link(`reg:${normPid.replace(/\s+/g, "").toUpperCase()}`, i);
+            }
+
+            if (normEmail) {
+                link(`email:${normEmail}`, i);
+            }
+        }
+
+        const groups = new Map();
+        for (let i = 0; i < n; i++) {
+            const root = find(i);
+            if (!groups.has(root)) groups.set(root, []);
+            groups.get(root).push(checkIns[i]);
+        }
+
+        const uniqueDocs = [...groups.values()].map((group) => {
+            // Prefer authoritative "ace" record with normalized aceId; otherwise pick earliest record
+            const preferred =
+                group.find((d) => d.memberType === "ace" && normalizeAceIdValue(d.aceId)) ||
+                group.find((d) => d.memberType === "ace") ||
+                group[0];
+            return preferred;
+        });
+
+        uniqueDocs.sort((a, b) => String(a.name || "").localeCompare(String(b.name || "")));
+
+        return uniqueDocs.map((doc, index) => ({
+            participantId: doc.participantId || normalizeAceIdValue(doc.aceId) || doc.email,
+            aceId: normalizeAceIdValue(doc.aceId) || null,
             memberType: doc.memberType,
             name: doc.name,
             email: doc.email,

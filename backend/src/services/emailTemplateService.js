@@ -33,7 +33,7 @@ export const buildEventVariables = (event = {}, extra = {}) => {
         description: event.description || "",
         registrationLink,
         certificateName: extra.certificateName || event.eventName || "",
-        emailHeader: DEFAULT_EMAIL_HEADER,
+        emailHeader: event.emailHeaderUrl || DEFAULT_EMAIL_HEADER,
         ...extra,
     };
 };

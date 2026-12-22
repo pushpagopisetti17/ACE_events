@@ -43,6 +43,12 @@ const eventSchema = new mongoose.Schema(
       trim: true,
     },
 
+    emailHeaderUrl: {
+      type: String,
+      default: "",
+      trim: true,
+    },
+
     workflow: {
       preEvent: {
         type: Boolean,

@@ -1,6 +1,7 @@
 import Event from "../models/Event.js";
 import CheckIn from "../models/CheckIn.js";
 import mongoose from "mongoose";
+import { getEventAttendanceStats } from "../services/checkInService.js";
 import { deleteImage } from "../services/cloudinaryService.js";
 import sheets from "../config/googleSheets.js";
 import { extractGoogleId, parseWorkflow, getLifecycleStatus, normalizeEvent } from "../utils/eventHelpers.js";
@@ -184,6 +185,22 @@ const getAllEvents = async (req, res, next) => {
             Event.countDocuments(query),
         ]);
 
+        const statsMap = new Map();
+        await Promise.all(
+            events.map(async (event) => {
+                const stats = await getEventAttendanceStats(event._id, event);
+                statsMap.set(String(event._id), {
+                    totalRegistered: stats.totalRegistered,
+                    totalAttended: stats.totalAttended,
+                    remaining: stats.remaining,
+                    eligibleCount: stats.eligibleCount,
+                    aceCount: stats.aceCount,
+                    nonAceCount: stats.nonAceCount,
+                    duplicateDocuments: stats.duplicateDocuments,
+                });
+            })
+        );
+
         return res.json({
             success: true,
             page,
@@ -191,9 +208,16 @@ const getAllEvents = async (req, res, next) => {
             totalEvents,
             events: events.map((event) => {
                 const normalized = normalizeEvent(event);
+                const attendanceStats = statsMap.get(String(event._id)) || {
+                    totalRegistered: 0,
+                    totalAttended: 0,
+                    remaining: 0,
+                    eligibleCount: 0,
+                };
                 return {
                     ...normalized,
                     lifecycleStatus: getLifecycleStatus(event.eventDate),
+                    attendanceStats,
                 };
             }),
         });
@@ -221,12 +245,14 @@ const getAllEvents = async (req, res, next) => {
         }
 
         const normalized = normalizeEvent(event);
+        const attendanceStats = await getEventAttendanceStats(event._id, event);
 
         res.status(200).json({
             success: true,
             event: {
                 ...normalized,
                 lifecycleStatus: getLifecycleStatus(event.eventDate),
+                attendanceStats,
             },
         });
     } catch (error) {
@@ -471,9 +497,9 @@ const configureCheckIn = async (req, res) => {
         const requiredPercentage = event.checkIn.attendanceRequired ?? 75;
 
         try {
-            const checkIns = await CheckIn.find({ eventId: event._id });
+            const checkIns = await CheckIn.find({ eventId: event._id }).lean();
             if (checkIns.length > 0 && configuredSessions.length > 0) {
-                for (const record of checkIns) {
+                const ops = checkIns.map((record) => {
                     const existingMap = new Map();
                     if (Array.isArray(record.sessions)) {
                         record.sessions.forEach((s) => {
@@ -481,7 +507,7 @@ const configureCheckIn = async (req, res) => {
                         });
                     }
 
-                    record.sessions = configuredSessions.map((cs, idx) => {
+                    const updatedSessions = configuredSessions.map((cs, idx) => {
                         let matched = existingMap.get(cs.sessionId);
                         if (!matched && record.sessions && record.sessions[idx]) {
                             const oldSess = record.sessions[idx];
@@ -501,24 +527,28 @@ const configureCheckIn = async (req, res) => {
                     });
 
                     const totalSessions = configuredSessions.length;
-                    const attendedSessions = record.sessions.filter((s) => s.checkedIn === true).length;
+                    const attendedSessions = updatedSessions.filter((s) => s.checkedIn === true).length;
                     const attendancePercentage = totalSessions > 0
                         ? Math.round((attendedSessions / totalSessions) * 100)
                         : 0;
 
-                    await CheckIn.updateOne(
-                        { _id: record._id },
-                        {
-                            $set: {
-                                sessions: record.sessions,
-                                totalSessions: totalSessions,
-                                attendedSessions: attendedSessions,
-                                attendancePercentage: attendancePercentage,
-                                eligible: attendancePercentage >= requiredPercentage,
+                    return {
+                        updateOne: {
+                            filter: { _id: record._id },
+                            update: {
+                                $set: {
+                                    sessions: updatedSessions,
+                                    totalSessions,
+                                    attendedSessions,
+                                    attendancePercentage,
+                                    eligible: attendancePercentage >= requiredPercentage,
+                                },
                             },
-                        }
-                    );
-                }
+                        },
+                    };
+                });
+
+                await CheckIn.bulkWrite(ops, { ordered: false });
             }
         } catch (syncErr) {
             console.error("Warning: Failed to sync checkIns during configureCheckIn:", syncErr);

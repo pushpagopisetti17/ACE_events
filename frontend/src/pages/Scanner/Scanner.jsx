@@ -1,6 +1,6 @@
-import { useState, useEffect, useRef } from "react";
+import { useState, useEffect, useRef, useCallback } from "react";
 import { useParams } from "react-router-dom";
-import { Html5Qrcode } from "html5-qrcode";
+import { Html5Qrcode, Html5QrcodeScannerState } from "html5-qrcode";
 import { toast } from "react-hot-toast";
 import { FaQrcode, FaCamera, FaKeyboard, FaCheckCircle, FaExclamationTriangle, FaRedo, FaTimesCircle } from "react-icons/fa";
 import Navbar from "../../components/layout/Navbar/Navbar";
@@ -84,8 +84,83 @@ const ERROR_MESSAGES = {
     SESSION_NOT_FOUND: "Session was not found for this event.",
     PARTICIPANT_NOT_FOUND: "Participant was not found for this event.",
     EVENT_NOT_FOUND: "Event was not found. Please select a valid event.",
-    ALREADY_CHECKED_IN: "Participant is already checked in for this session.",
+    ALREADY_CHECKED_IN: "Already scanned for this session",
     INVALID_EVENT_ID: "Invalid Event ID provided.",
+    ACM_ID_REQUIRED: "Please enter a valid ACM ID.",
+    ACM_MEMBERSHIP_NOT_FOUND: "This ACM ID was not found in the ACM members database (ACE_REG).",
+    EVOLVEX_REGISTRATION_NOT_FOUND: "This ACM ID is not registered for EvolveX.",
+    ACM_AND_REGISTRATION_NOT_FOUND: "This ACM ID was not found in ACE_REG or EvolveX registrations.",
+    EMAIL_REQUIRED: "Please enter the participant's registered Gmail address.",
+    INVALID_EMAIL: "Please enter a valid email address.",
+    WRONG_CATEGORY: "Participant category does not match this verification method.",
+    WRONG_EVENT: "This participant or QR code does not belong to the selected event.",
+    INVALID_REGISTRATION_STATUS: "This EvolveX registration is invalid or incomplete.",
+    INVALID_PAYMENT_STATUS: "This EvolveX registration does not have a valid payment status.",
+    EXTERNAL_DB_ERROR: "Unable to connect to external registration database. Please try again.",
+};
+
+const METHOD_LABELS = {
+    qr: "QR Scan",
+    acm_qr: "ACM Card QR",
+    acm_id: "Manual ACM ID",
+    manual: "Manual Verification",
+};
+
+const formatDateIST = (dateVal) => {
+    if (!dateVal) return "";
+    const d = new Date(dateVal);
+    if (Number.isNaN(d.getTime())) return String(dateVal);
+    return d.toLocaleDateString("en-IN", { timeZone: "Asia/Kolkata" });
+};
+
+const getSessionStorageKey = (eventId) => `last_session_id_${eventId}`;
+
+const timeToMinutesLocal = (time = "") => {
+    const [h, m] = String(time).split(":").map(Number);
+    if (Number.isNaN(h) || Number.isNaN(m) || h < 0 || h > 23 || m < 0 || m > 59) return null;
+    return h * 60 + m;
+};
+
+const pickBestSessionId = (eventObj, preferredSessionId = "") => {
+    const sessions = eventObj?.checkIn?.sessions || [];
+    if (!sessions.length) return "";
+
+    if (preferredSessionId && sessions.some((s) => s.sessionId === preferredSessionId)) {
+        return preferredSessionId;
+    }
+
+    const savedSessionId = eventObj?._id
+        ? localStorage.getItem(getSessionStorageKey(eventObj._id))
+        : "";
+    if (savedSessionId && sessions.some((s) => s.sessionId === savedSessionId)) {
+        return savedSessionId;
+    }
+
+    // Prefer currently active session in Asia/Kolkata
+    const now = new Date();
+    const todayIST = new Intl.DateTimeFormat("en-CA", { timeZone: "Asia/Kolkata" }).format(now);
+    const parts = new Intl.DateTimeFormat("en-GB", {
+        timeZone: "Asia/Kolkata",
+        hour: "2-digit",
+        minute: "2-digit",
+        hourCycle: "h23",
+    }).formatToParts(now);
+    const curMin = Number(parts.find((p) => p.type === "hour")?.value) * 60 + Number(parts.find((p) => p.type === "minute")?.value);
+
+    const activeMatches = sessions
+        .filter((s) => {
+            if (s.date !== todayIST) return false;
+            const start = timeToMinutesLocal(s.startTime);
+            const end = timeToMinutesLocal(s.endTime);
+            return start !== null && end !== null && curMin >= start && curMin <= end;
+        })
+        .sort((a, b) => (timeToMinutesLocal(b.startTime) || 0) - (timeToMinutesLocal(a.startTime) || 0));
+
+    if (activeMatches[0]) {
+        return activeMatches[0].sessionId;
+    }
+
+    return sessions[0].sessionId || "";
 };
 
 function Scanner() {
@@ -111,8 +186,22 @@ function Scanner() {
     const [selectedEventObj, setSelectedEventObj] = useState(null);
 
     const html5QrCodeRef = useRef(null);
-    const autoResumeTimerRef = useRef(null);
+    const modeRef = useRef(mode);
+    const activeEventIdRef = useRef(manualForm.eventId);
+    const processingRef = useRef(false);
+    const scanLockedRef = useRef(false);
+    const startingRef = useRef(false);
+    const scanningRef = useRef(false);
+    const routeTokenHandledRef = useRef(null);
     const scannerRegionId = "qr-reader-region";
+
+    useEffect(() => {
+        modeRef.current = mode;
+    }, [mode]);
+
+    useEffect(() => {
+        activeEventIdRef.current = manualForm.eventId;
+    }, [manualForm.eventId]);
 
     let currentUser = null;
     try {
@@ -121,92 +210,124 @@ function Scanner() {
         currentUser = null;
     }
 
-    // Load available events to facilitate manual check-in
-    useEffect(() => {
-        getEvents(1, 100, "all")
-            .then((data) => {
-                const list = data?.events || [];
-                setEventsList(list);
+    // Load available events dynamically from DB (preserving selected event & session across reloads/navigation)
+    const loadEventsDynamic = useCallback(async () => {
+        try {
+            const data = await getEvents(1, 100, "all");
+            const list = data?.events || [];
+            setEventsList(list);
 
-                if (list.length > 0) {
-                    const savedId = localStorage.getItem("last_event_id");
-                    const matched = list.find((ev) => ev._id === savedId);
-                    const active = matched || list[0];
-                    setSelectedEventObj(active);
+            if (list.length === 0) {
+                setSelectedEventObj(null);
+                return;
+            }
 
-                    const activeSessions = active.checkIn?.sessions || [];
-                    const defaultSessionId = activeSessions[0]?.sessionId || "";
+            const preferredEventId = activeEventIdRef.current || localStorage.getItem("last_event_id") || "";
+            const matched = list.find((ev) => ev._id === preferredEventId);
+            const active = matched || list[0];
+            setSelectedEventObj(active);
 
-                    setManualForm((prev) => ({
-                        ...prev,
-                        eventId: active._id,
-                        sessionId: defaultSessionId,
-                    }));
-                    localStorage.setItem("last_event_id", active._id);
-                } else {
-                    setSelectedEventObj(null);
+            const resolvedSessionId = pickBestSessionId(active);
+
+            setManualForm((prev) => {
+                const keepSession =
+                    prev.eventId === active._id &&
+                    prev.sessionId &&
+                    (active.checkIn?.sessions || []).some((s) => s.sessionId === prev.sessionId);
+                const nextSessionId = keepSession ? prev.sessionId : resolvedSessionId;
+                if (active._id && nextSessionId) {
+                    localStorage.setItem(getSessionStorageKey(active._id), nextSessionId);
                 }
-            })
-            .catch((err) => {
-                console.error("Failed to load events for scanner:", err);
+                return {
+                    ...prev,
+                    eventId: active._id,
+                    sessionId: nextSessionId,
+                };
             });
+            activeEventIdRef.current = active._id;
+            localStorage.setItem("last_event_id", active._id);
+        } catch (err) {
+            console.error("Failed to load events for scanner:", err);
+        }
     }, []);
+
+    useEffect(() => {
+        loadEventsDynamic();
+        const onFocus = () => loadEventsDynamic();
+        window.addEventListener("focus", onFocus);
+        return () => window.removeEventListener("focus", onFocus);
+    }, [loadEventsDynamic]);
 
     const handleEventChange = (newEventId) => {
         const found = eventsList.find((ev) => ev._id === newEventId);
         setSelectedEventObj(found || null);
-        const defaultSessionId = found?.checkIn?.sessions?.[0]?.sessionId || "";
+        const nextSessionId = pickBestSessionId(found);
 
         setManualForm((prev) => ({
             ...prev,
             eventId: newEventId,
-            sessionId: defaultSessionId,
+            sessionId: nextSessionId,
         }));
+        activeEventIdRef.current = newEventId;
+        setScanResult(null);
+        scanLockedRef.current = false;
 
         if (newEventId) {
             localStorage.setItem("last_event_id", newEventId);
+            if (nextSessionId) {
+                localStorage.setItem(getSessionStorageKey(newEventId), nextSessionId);
+            }
         }
     };
 
-    // Handle token from URL if loaded as /checkin/scan/:qrToken
-    useEffect(() => {
-        if (routeQrToken) {
-            handleScanToken(routeQrToken);
+    const getScannerState = () => {
+        const instance = html5QrCodeRef.current;
+        if (!instance) return Html5QrcodeScannerState.NOT_STARTED;
+        try {
+            return instance.getState();
+        } catch {
+            return instance.isScanning
+                ? Html5QrcodeScannerState.SCANNING
+                : Html5QrcodeScannerState.NOT_STARTED;
         }
-    }, [routeQrToken]);
-
-    const extractToken = (rawText) => {
-        if (!rawText) return "";
-        const clean = rawText.trim();
-        // Check if QR text contains Xcelerate verification URL
-        if (clean.includes("/verify/")) {
-            const parts = clean.split("/verify/");
-            return parts[1]?.split("?")[0]?.split("/")[0]?.trim() || clean;
-        }
-        // Check if QR text contains URL like .../checkin/scan/<token>
-        if (clean.includes("/checkin/scan/")) {
-            const parts = clean.split("/checkin/scan/");
-            return parts[1]?.split("?")[0]?.split("/")[0]?.trim() || clean;
-        }
-        return clean;
     };
 
-    const handleScanToken = async (rawToken) => {
-        if (processing) return;
-        const token = extractToken(rawToken);
-        if (!token) return;
+    const pauseScanner = useCallback(() => {
+        const instance = html5QrCodeRef.current;
+        if (!instance) return;
+        try {
+            const state = getScannerState();
+            if (state === Html5QrcodeScannerState.SCANNING) {
+                instance.pause(true);
+            }
+        } catch {
+            // Ignore pause error if stream is stopping/transitioning
+        }
+    }, []);
+
+    const handleScanToken = useCallback(async (rawToken) => {
+        if (processingRef.current) return;
+        const payload = String(rawToken || "").trim();
+        if (!payload) {
+            scanLockedRef.current = false;
+            return;
+        }
 
         try {
+            processingRef.current = true;
+            scanLockedRef.current = true;
             setProcessing(true);
             setScanResult(null);
 
-            const res = await scanCheckIn(token);
+            const activeEventId = activeEventIdRef.current || localStorage.getItem("last_event_id") || null;
+            const res = await scanCheckIn(payload, activeEventId);
 
             if (res.success) {
                 setScanResult({
                     type: "success",
                     title: "Check-In Successful",
                     message: res.message || "Participant checked in successfully.",
+                    method: res.method || "qr",
                     participant: res.participant,
                     session: res.session,
                     attendance: res.attendance,
@@ -218,7 +339,7 @@ function Scanner() {
         } catch (err) {
             const data = err.response?.data;
             const code = data?.code || "INVALID_QR";
-            const userMsg = ERROR_MESSAGES[code] || data?.message || "Failed to process scan.";
+            const userMsg = data?.message || ERROR_MESSAGES[code] || "Failed to process scan.";
 
             if (code === "ALREADY_CHECKED_IN") {
                 setScanResult({
@@ -243,24 +364,43 @@ function Scanner() {
                 toast.error(userMsg);
             }
         } finally {
+            processingRef.current = false;
             setProcessing(false);
-            if (autoResumeTimerRef.current) {
-                clearTimeout(autoResumeTimerRef.current);
-            }
-            autoResumeTimerRef.current = setTimeout(() => {
-                resumeScanner();
-            }, 2500);
         }
-    };
+    }, []);
 
-    // Camera Lifecycle
-    const startScanner = async () => {
-        if (startingScanner || scanning) return;
+    // Handle token from URL if loaded as /checkin/scan/:qrToken (runs once per route token)
+    useEffect(() => {
+        if (routeQrToken && routeTokenHandledRef.current !== routeQrToken) {
+            routeTokenHandledRef.current = routeQrToken;
+            handleScanToken(routeQrToken);
+        }
+    }, [routeQrToken, handleScanToken]);
+
+    // Camera Lifecycle — guarded by refs to prevent multiple camera instances & duplicate callbacks
+    const startScanner = useCallback(async () => {
+        if (startingRef.current) return;
         setCameraError("");
         setScanResult(null);
+        scanLockedRef.current = false;
 
         try {
+            const currentState = getScannerState();
+            if (currentState === Html5QrcodeScannerState.SCANNING) {
+                scanningRef.current = true;
+                setScanning(true);
+                return;
+            }
+            if (currentState === Html5QrcodeScannerState.PAUSED && html5QrCodeRef.current) {
+                html5QrCodeRef.current.resume();
+                scanningRef.current = true;
+                setScanning(true);
+                return;
+            }
+
+            startingRef.current = true;
             setStartingScanner(true);
+
             const element = document.getElementById(scannerRegionId);
             if (!element) {
                 throw new Error(`HTML Element with id=${scannerRegionId} not found`);
@@ -268,12 +408,6 @@ function Scanner() {
 
             if (!html5QrCodeRef.current) {
                 html5QrCodeRef.current = new Html5Qrcode(scannerRegionId);
-            }
-
-            if (html5QrCodeRef.current.isScanning) {
-                console.log("Scanner is already scanning.");
-                setScanning(true);
-                return;
             }
 
             const config = {
@@ -290,7 +424,11 @@ function Scanner() {
                 { facingMode: "environment" },
                 config,
                 (decodedText) => {
-                    // Stop scanning temporarily after detect to prevent spamming
+                    if (scanLockedRef.current || processingRef.current || modeRef.current !== "camera") {
+                        return;
+                    }
+                    // Lock synchronously before pausing & calling backend to eliminate duplicate callbacks
+                    scanLockedRef.current = true;
                     pauseScanner();
                     handleScanToken(decodedText);
                 },
@@ -299,6 +437,7 @@ function Scanner() {
                 }
             );
 
+            scanningRef.current = true;
             setScanning(true);
         } catch (err) {
             console.error("Camera start error:", err);
@@ -313,70 +452,83 @@ function Scanner() {
             }
 
             setCameraError(message);
+            scanningRef.current = false;
             setScanning(false);
             toast.error(message);
         } finally {
+            startingRef.current = false;
             setStartingScanner(false);
         }
-    };
+    }, [handleScanToken, pauseScanner]);
 
-    const stopScanner = async () => {
-        if (html5QrCodeRef.current) {
+    const stopScanner = useCallback(async () => {
+        scanLockedRef.current = false;
+        const instance = html5QrCodeRef.current;
+        if (instance) {
             try {
-                if (html5QrCodeRef.current.isScanning) {
-                    await html5QrCodeRef.current.stop();
+                const state = getScannerState();
+                if (state === Html5QrcodeScannerState.SCANNING || state === Html5QrcodeScannerState.PAUSED) {
+                    await instance.stop();
                 }
             } catch (err) {
                 console.error("Camera stop error:", err);
             } finally {
+                scanningRef.current = false;
                 setScanning(false);
             }
         } else {
+            scanningRef.current = false;
             setScanning(false);
         }
-    };
+    }, []);
 
-    const pauseScanner = async () => {
-        if (html5QrCodeRef.current) {
-            try {
-                if (html5QrCodeRef.current.isScanning) {
-                    await html5QrCodeRef.current.pause(false);
-                }
-            } catch (e) {
-                // Ignore pause error
-            }
-        }
-    };
-
-    const resumeScanner = async () => {
-        if (autoResumeTimerRef.current) {
-            clearTimeout(autoResumeTimerRef.current);
-            autoResumeTimerRef.current = null;
-        }
-        if (processing || startingScanner) return;
+    const resumeScanner = useCallback(async () => {
+        if (processingRef.current || startingRef.current) return;
         setScanResult(null);
-        if (html5QrCodeRef.current && scanning) {
-            try {
-                html5QrCodeRef.current.resume();
-            } catch (e) {
-                startScanner();
+        setCameraError("");
+        scanLockedRef.current = false;
+
+        // If user clicked Scan Next while on a non-camera tab, just reset result panel
+        if (modeRef.current !== "camera") return;
+
+        const instance = html5QrCodeRef.current;
+        if (instance) {
+            const state = getScannerState();
+            if (state === Html5QrcodeScannerState.PAUSED) {
+                try {
+                    instance.resume();
+                    scanningRef.current = true;
+                    setScanning(true);
+                    return;
+                } catch {
+                    // Fall through to full clean restart if resume throws
+                }
+            } else if (state === Html5QrcodeScannerState.SCANNING) {
+                scanningRef.current = true;
+                setScanning(true);
+                return;
             }
-        } else {
-            startScanner();
         }
-    };
+
+        // Restart cleanly if stopped or resume failed
+        await stopScanner();
+        await startScanner();
+    }, [startScanner, stopScanner]);
 
     useEffect(() => {
         return () => {
-            if (autoResumeTimerRef.current) {
-                clearTimeout(autoResumeTimerRef.current);
-            }
-            if (html5QrCodeRef.current) {
+            const instance = html5QrCodeRef.current;
+            if (instance) {
                 try {
-                    if (html5QrCodeRef.current.isScanning) {
-                        html5QrCodeRef.current.stop().catch(() => {});
+                    const state = instance.getState();
+                    if (state === Html5QrcodeScannerState.SCANNING || state === Html5QrcodeScannerState.PAUSED) {
+                        instance.stop().catch(() => {});
                     }
-                } catch (e) {}
+                } catch {
+                    if (instance.isScanning) {
+                        instance.stop().catch(() => {});
+                    }
+                }
             }
         };
     }, []);
@@ -422,6 +574,7 @@ function Scanner() {
                     type: "success",
                     title: "Manual Check-In Successful",
                     message: res.message || "Participant manually checked in successfully.",
+                    method: res.method || "manual",
                     participant: res.participant,
                     session: res.session,
                     attendance: res.attendance,
@@ -437,7 +590,7 @@ function Scanner() {
         } catch (err) {
             const data = err.response?.data;
             const code = data?.code || "ERROR";
-            const userMsg = (code && ERROR_MESSAGES[code]) || data?.message || "Failed to process manual check-in.";
+            const userMsg = data?.message || (code && ERROR_MESSAGES[code]) || "Failed to process manual check-in.";
 
             if (code === "ALREADY_CHECKED_IN") {
                 setScanResult({
@@ -509,6 +662,24 @@ function Scanner() {
                     {/* Left/Scanner Box */}
                     <div className="scanner-panel">
                         <div className="camera-section" style={{ display: mode === "camera" ? "block" : "none" }}>
+                            {eventsList.length > 0 && (
+                                <div className="input-group" style={{ marginBottom: "12px" }}>
+                                    <label style={{ fontSize: "0.85rem", fontWeight: "600", marginBottom: "4px", display: "block" }}>
+                                        Active Event
+                                    </label>
+                                    <select
+                                        value={manualForm.eventId}
+                                        onChange={(e) => handleEventChange(e.target.value)}
+                                        style={{ width: "100%", padding: "10px 12px", borderRadius: "8px", border: "1px solid #cbd5e1", background: "#ffffff", fontSize: "0.95rem" }}
+                                    >
+                                        {eventsList.map((ev) => (
+                                            <option key={ev._id} value={ev._id}>
+                                                {ev.eventName} ({formatDateIST(ev.eventDate)})
+                                            </option>
+                                        ))}
+                                    </select>
+                                </div>
+                            )}
                             <div className="camera-viewport-wrap">
                                 <div id={scannerRegionId} className="qr-viewport"></div>
 
@@ -602,7 +773,7 @@ function Scanner() {
                                         >
                                             {eventsList.map((ev) => (
                                                 <option key={ev._id} value={ev._id}>
-                                                    {ev.eventName} ({new Date(ev.eventDate).toLocaleDateString()})
+                                                    {ev.eventName} ({formatDateIST(ev.eventDate)})
                                                 </option>
                                             ))}
                                         </select>
@@ -640,12 +811,16 @@ function Scanner() {
                                         <label>Select Session</label>
                                         <select
                                             value={manualForm.sessionId}
-                                            onChange={(e) =>
-                                                setManualForm({
-                                                    ...manualForm,
-                                                    sessionId: e.target.value,
-                                                })
-                                            }
+                                            onChange={(e) => {
+                                                const nextSessionId = e.target.value;
+                                                setManualForm((prev) => ({
+                                                    ...prev,
+                                                    sessionId: nextSessionId,
+                                                }));
+                                                if (manualForm.eventId && nextSessionId) {
+                                                    localStorage.setItem(getSessionStorageKey(manualForm.eventId), nextSessionId);
+                                                }
+                                            }}
                                         >
                                             {selectedEventObj.checkIn.sessions.map((s) => (
                                                 <option key={s.sessionId} value={s.sessionId}>
@@ -716,6 +891,37 @@ function Scanner() {
                                             <span>Email</span>
                                             <strong>{scanResult.participant.email}</strong>
                                         </div>
+
+                                        {scanResult.participant.branch && (
+                                            <div className="info-item">
+                                                <span>Branch</span>
+                                                <strong>
+                                                    {scanResult.participant.branch}
+                                                    {scanResult.participant.section ? ` (${scanResult.participant.section})` : ""}
+                                                </strong>
+                                            </div>
+                                        )}
+
+                                        {scanResult.participant.registrationNumber && (
+                                            <div className="info-item">
+                                                <span>College Reg No</span>
+                                                <strong>{scanResult.participant.registrationNumber}</strong>
+                                            </div>
+                                        )}
+
+                                        {scanResult.participant.paymentMode && (
+                                            <div className="info-item">
+                                                <span>Payment Mode</span>
+                                                <strong>{scanResult.participant.paymentMode}</strong>
+                                            </div>
+                                        )}
+
+                                        {scanResult.method && (
+                                            <div className="info-item">
+                                                <span>Verification Method</span>
+                                                <strong>{METHOD_LABELS[scanResult.method] || scanResult.method}</strong>
+                                            </div>
+                                        )}
                                     </div>
                                 )}
 

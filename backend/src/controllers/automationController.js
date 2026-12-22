@@ -92,8 +92,10 @@ export const previewParticipants = async (req, res) => {
         res.status(200).json({
             success: true,
             total: participants.length,
-            participants: participants.map(({ aceId, name, email, branch, emailStatus }) => ({
-                aceId,
+            participants: participants.map(({ participantId, aceId, memberType, name, email, branch, emailStatus }) => ({
+                participantId: participantId || aceId || email,
+                aceId: aceId || null,
+                memberType: memberType || (aceId ? "ace" : "non-ace"),
                 name,
                 email,
                 branch,

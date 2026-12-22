@@ -127,6 +127,16 @@ export const UNIFIED_HEADER_ALIASES = {
         "ace id",
         "aceid",
         "ace_id",
+        "ace reg no",
+        "ace regd no",
+        "acm id",
+        "acmid",
+        "acm_id",
+        "acm reg no",
+        "acm regd no",
+        "acm member id",
+        "member id",
+        "membership id",
     ],
 
     name: [

@@ -25,6 +25,14 @@ function EventCard({ event, onArchive, onDelete, isArchiving = false, isDeleting
                     📄 {event.registrationSource}
                 </p>
 
+                {(event.checkIn?.enabled || event.attendanceStats?.totalRegistered > 0) && (
+                    <p style={{ fontSize: "0.88rem", color: "#374151", fontWeight: "500" }}>
+                        👥 Registered: <strong>{event.attendanceStats?.totalRegistered ?? 0}</strong> · Attended:{" "}
+                        <strong style={{ color: "#16a34a" }}>{event.attendanceStats?.totalAttended ?? 0}</strong> · Remaining:{" "}
+                        <strong style={{ color: "#d97706" }}>{event.attendanceStats?.remaining ?? 0}</strong>
+                    </p>
+                )}
+
                 <span className={`lifecycle ${lifecycle}`}>
                     {lifecycle}
                     {event.archived ? " · archived" : ""}

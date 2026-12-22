@@ -180,7 +180,9 @@ function EventDetails() {
 
     // Check-In Records State
     const [checkInRecords, setCheckInRecords] = useState([]);
+    const [checkInStats, setCheckInStats] = useState(null);
     const [loadingRecords, setLoadingRecords] = useState(false);
+    const loadingRecordsRef = useRef(false);
     const [recordsSearch, setRecordsSearch] = useState("");
     const [selectedQrParticipant, setSelectedQrParticipant] = useState(null);
     const [qrImageUrl, setQrImageUrl] = useState("");
@@ -366,25 +368,36 @@ function EventDetails() {
     }, [event?._id]);
 
     // Load Check-In records when switching to check-in phase or records step
-    const fetchRecords = async () => {
-        if (!event?._id || loadingRecords) return;
+    const fetchRecords = async (silent = false) => {
+        if (!event?._id || loadingRecordsRef.current) return;
         try {
-            setLoadingRecords(true);
+            loadingRecordsRef.current = true;
+            if (!silent) setLoadingRecords(true);
             const data = await getEventCheckIns(event._id);
             setCheckInRecords(data.checkIns || []);
+            if (data.stats) setCheckInStats(data.stats);
         } catch (error) {
-            // Check-in might not be initialized yet
-            setCheckInRecords([]);
+            if (!silent) {
+                setCheckInRecords([]);
+                setCheckInStats(null);
+            }
         } finally {
-            setLoadingRecords(false);
+            loadingRecordsRef.current = false;
+            if (!silent) setLoadingRecords(false);
         }
     };
 
     useEffect(() => {
-        if (activePhase === "checkin" && checkInStep === "records") {
-            fetchRecords();
-        }
-    }, [activePhase, checkInStep]);
+        if (activePhase !== "checkin" || checkInStep !== "records" || !event?._id) return;
+        fetchRecords();
+        const interval = setInterval(() => fetchRecords(true), 10000);
+        const onFocus = () => fetchRecords(true);
+        window.addEventListener("focus", onFocus);
+        return () => {
+            clearInterval(interval);
+            window.removeEventListener("focus", onFocus);
+        };
+    }, [activePhase, checkInStep, event?._id]);
 
     const preEnabled = event?.workflow?.preEvent !== false;
     const postEnabled = event?.workflow?.postEvent !== false;
@@ -853,6 +866,7 @@ function EventDetails() {
 
             const res = await initializeCheckIn(event._id, data);
             setCheckInInitResult(res);
+            if (res.stats) setCheckInStats(res.stats);
             toast.success("Check-In records initialized successfully!");
             await fetchRecords();
         } catch (error) {
@@ -903,9 +917,12 @@ function EventDetails() {
         );
     });
 
-    const aceCount = checkInRecords.filter((r) => r.memberType === "ace").length;
-    const nonAceCount = checkInRecords.filter((r) => r.memberType === "non-ace").length;
-    const eligibleCount = checkInRecords.filter((r) => r.eligible).length;
+    const totalRegistered = checkInStats?.totalRegistered ?? checkInRecords.length;
+    const totalAttended = checkInStats?.totalAttended ?? checkInRecords.filter((r) => (r.attendedSessions || 0) > 0 || r.sessions?.some((sess) => sess.checkedIn)).length;
+    const remainingCount = checkInStats?.remaining ?? Math.max(0, totalRegistered - totalAttended);
+    const aceCount = checkInStats?.aceCount ?? checkInRecords.filter((r) => r.memberType === "ace").length;
+    const nonAceCount = checkInStats?.nonAceCount ?? checkInRecords.filter((r) => r.memberType === "non-ace").length;
+    const eligibleCount = checkInStats?.eligibleCount ?? checkInRecords.filter((r) => r.eligible).length;
 
     return (
         <>
@@ -1425,7 +1442,7 @@ function EventDetails() {
                                             </div>
                                             <div className="init-stat-box existing">
                                                 <span>Already Existing</span>
-                                                <strong>{checkInInitResult.existing}</strong>
+                                                <strong>{(checkInInitResult.existing || 0) + (checkInInitResult.updated || 0)}</strong>
                                             </div>
                                             <div className="init-stat-box failed">
                                                 <span>Failed</span>
@@ -1478,7 +1495,7 @@ function EventDetails() {
                                         >
                                             <FaDownload /> Download Attendance CSV
                                         </Button>
-                                        <Button variant="secondary" onClick={fetchRecords} disabled={loadingRecords}>
+                                        <Button variant="secondary" onClick={() => fetchRecords(false)} disabled={loadingRecords}>
                                             <FaSync /> {loadingRecords ? "Refreshing..." : "Refresh"}
                                         </Button>
                                     </div>
@@ -1487,8 +1504,16 @@ function EventDetails() {
                                 {/* Summary Stats */}
                                 <div className="records-summary-grid">
                                     <div className="summary-stat-box">
-                                        <span>Total Participants</span>
-                                        <strong>{checkInRecords.length}</strong>
+                                        <span>Registered</span>
+                                        <strong>{totalRegistered}</strong>
+                                    </div>
+                                    <div className="summary-stat-box">
+                                        <span>Attended</span>
+                                        <strong style={{ color: "#16a34a" }}>{totalAttended}</strong>
+                                    </div>
+                                    <div className="summary-stat-box">
+                                        <span>Remaining</span>
+                                        <strong style={{ color: "#d97706" }}>{remainingCount}</strong>
                                     </div>
                                     <div className="summary-stat-box">
                                         <span>ACE Members</span>
@@ -1500,9 +1525,29 @@ function EventDetails() {
                                     </div>
                                     <div className="summary-stat-box">
                                         <span>Eligible Participants</span>
-                                        <strong style={{ color: "#16a34a" }}>{eligibleCount}</strong>
+                                        <strong style={{ color: "#2563eb" }}>{eligibleCount}</strong>
                                     </div>
                                 </div>
+
+                                {checkInStats?.sessions?.length > 0 && (
+                                    <div style={{ display: "flex", gap: "10px", flexWrap: "wrap", marginBottom: "16px" }}>
+                                        {checkInStats.sessions.map((sess) => (
+                                            <span
+                                                key={sess.sessionId}
+                                                style={{
+                                                    fontSize: "0.82rem",
+                                                    padding: "6px 12px",
+                                                    borderRadius: "999px",
+                                                    background: "#f1f5f9",
+                                                    color: "#334155",
+                                                    fontWeight: "600",
+                                                }}
+                                            >
+                                                {sess.name}: {sess.attended} attended · {sess.remaining} remaining
+                                            </span>
+                                        ))}
+                                    </div>
+                                )}
 
                                 {/* Search Bar */}
                                 <div className="search-bar-wrap">
@@ -1734,8 +1779,8 @@ function EventDetails() {
                                                     </thead>
                                                     <tbody>
                                                         {participantPreview.map((row, i) => (
-                                                            <tr key={row.email || i}>
-                                                                <td>{row.participantId || row.registrationNumber || "--"}</td>
+                                                            <tr key={row.participantId || row.aceId || row.email || i}>
+                                                                <td>{row.participantId || row.aceId || row.registrationNumber || "--"}</td>
                                                                 <td>{row.name || "--"}</td>
                                                                 <td>{row.email}</td>
                                                                 <td>{row.branch || "--"}</td>

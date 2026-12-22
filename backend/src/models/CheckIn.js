@@ -29,7 +29,7 @@ const sessionAttendanceSchema = new mongoose.Schema(
 
         method: {
             type: String,
-            enum: ["qr", "manual"],
+            enum: ["qr", "manual", "acm_id", "acm_qr"],
             default: "qr",
         },
     },

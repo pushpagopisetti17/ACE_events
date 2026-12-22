@@ -1,11 +1,17 @@
+import mongoose from "mongoose";
 import Event from "../models/Event.js";
 import CheckIn from "../models/CheckIn.js";
 
 import {
     createCheckInsForParticipants,
     generateParticipantQr,
+    getEventAttendanceStats,
     processCheckIn,
     processManualCheckIn,
+    searchAcmParticipant,
+    processAcmCheckIn,
+    searchNonAcmEvolvexParticipant,
+    processNonAcmEvolvexCheckIn,
 } from "../services/checkInService.js";
 
 import { getRecipients } from "../services/recipientService.js";
@@ -22,10 +28,10 @@ export const initializeCheckIn = async (req, res) => {
     try {
         const { eventId } = req.params;
 
-        if (!eventId) {
+        if (!eventId || !mongoose.Types.ObjectId.isValid(eventId)) {
             return res.status(400).json({
                 success: false,
-                message: "Event ID is required.",
+                message: "A valid Event ID is required.",
             });
         }
 
@@ -82,14 +88,18 @@ export const initializeCheckIn = async (req, res) => {
                 participants,
             });
 
+        const stats = await getEventAttendanceStats(event._id, event);
+
         return res.status(200).json({
             success: true,
             message: "Check-In records initialized successfully.",
             totalParticipants: participants.length,
             created: result.created.length,
+            updated: result.updated.length,
             existing: result.existing.length,
             failed: result.failed.length,
             failures: result.failed,
+            stats,
         });
     } catch (error) {
         console.error(
@@ -114,22 +124,26 @@ export const getEventCheckIns = async (req, res) => {
     try {
         const { eventId } = req.params;
 
-        if (!eventId) {
+        if (!eventId || !mongoose.Types.ObjectId.isValid(eventId)) {
             return res.status(400).json({
                 success: false,
-                message: "Event ID is required.",
+                message: "A valid Event ID is required.",
             });
         }
 
-        const checkIns = await CheckIn.find({
-            eventId,
-        }).sort({
-            name: 1,
-        });
+        const [checkIns, stats] = await Promise.all([
+            CheckIn.find({
+                eventId,
+            }).sort({
+                name: 1,
+            }),
+            getEventAttendanceStats(eventId),
+        ]);
 
         return res.status(200).json({
             success: true,
             count: checkIns.length,
+            stats,
             checkIns,
         });
     } catch (error) {
@@ -149,6 +163,45 @@ export const getEventCheckIns = async (req, res) => {
 
 
 /*
+ * Get aggregate attendance counts for an event (Admin + Scanner).
+ * Returns Registered, Attended, Remaining, Eligible, and per-session counts.
+ */
+export const getEventCheckInStats = async (req, res) => {
+    try {
+        const { eventId } = req.params;
+
+        if (!eventId || !mongoose.Types.ObjectId.isValid(eventId)) {
+            return res.status(400).json({
+                success: false,
+                message: "A valid Event ID is required.",
+            });
+        }
+
+        const event = await Event.findById(eventId).select("checkIn");
+        if (!event) {
+            return res.status(404).json({
+                success: false,
+                message: "Event not found.",
+            });
+        }
+
+        const stats = await getEventAttendanceStats(event._id, event);
+
+        return res.status(200).json({
+            success: true,
+            stats,
+        });
+    } catch (error) {
+        console.error("Get Check-In stats error:", error);
+        return res.status(500).json({
+            success: false,
+            message: error.message || "Failed to load attendance counts.",
+        });
+    }
+};
+
+
+/*
  * Get a participant's QR image.
  *
  * The QR token is stored in the CheckIn record. Looked up by
@@ -160,11 +213,11 @@ export const getParticipantQr = async (req, res) => {
     try {
         const { eventId, participantId: rawParticipantId } = req.params;
 
-        if (!eventId || !rawParticipantId) {
+        if (!eventId || !mongoose.Types.ObjectId.isValid(eventId) || !rawParticipantId) {
             return res.status(400).json({
                 success: false,
                 message:
-                    "Event ID and participant ID are required.",
+                    "A valid Event ID and participant ID are required.",
             });
         }
 
@@ -223,7 +276,7 @@ export const getParticipantQr = async (req, res) => {
  */
 export const scanCheckIn = async (req, res) => {
     try {
-        const { qrToken } = req.body;
+        const { qrToken, eventId } = req.body;
 
         if (!qrToken) {
             return res.status(400).json({
@@ -234,6 +287,7 @@ export const scanCheckIn = async (req, res) => {
 
         const result = await processCheckIn({
             qrToken,
+            eventId: eventId || null,
         });
 
         /*
@@ -312,6 +366,149 @@ export const manualCheckIn = async (req, res) => {
             message:
                 error.message ||
                 "Failed to process manual check-in.",
+        });
+    }
+};
+
+
+/*
+ * Search & verify an ACM participant against BOTH ACE_REG and EvolveX DB.
+ * Read-only lookup for confirmation before marking attendance.
+ */
+export const searchAcmMember = async (req, res) => {
+    try {
+        const { eventId, acmId, sessionId } = req.query;
+
+        if (!eventId || !acmId) {
+            return res.status(400).json({
+                success: false,
+                message: "Event ID and ACM ID are required.",
+            });
+        }
+
+        const result = await searchAcmParticipant({
+            eventId,
+            acmId,
+            sessionId: sessionId || null,
+        });
+
+        if (!result.success) {
+            return res.status(400).json(result);
+        }
+
+        return res.status(200).json(result);
+    } catch (error) {
+        console.error("Search ACM member error:", error);
+        return res.status(500).json({
+            success: false,
+            message: error.message || "Failed to verify ACM ID.",
+        });
+    }
+};
+
+
+/*
+ * Verify & mark attendance for an ACM participant (Admin + Scanner).
+ */
+export const verifyAcmCheckIn = async (req, res) => {
+    try {
+        const { eventId, acmId, sessionId } = req.body;
+
+        if (!eventId || !acmId) {
+            return res.status(400).json({
+                success: false,
+                message: "Event ID and ACM ID are required.",
+            });
+        }
+
+        const result = await processAcmCheckIn({
+            eventId,
+            acmId,
+            sessionId: sessionId || null,
+        });
+
+        if (!result.success) {
+            return res.status(400).json(result);
+        }
+
+        return res.status(200).json(result);
+    } catch (error) {
+        console.error("Verify ACM Check-In error:", error);
+        return res.status(500).json({
+            success: false,
+            message: error.message || "Failed to process ACM check-in.",
+        });
+    }
+};
+
+
+/*
+ * Search & verify a Non-ACM EvolveX participant by registered Gmail address.
+ * Read-only lookup against evovlex_real_registrations for confirmation before marking attendance.
+ */
+export const searchNonAcmMember = async (req, res) => {
+    try {
+        const { eventId, email, sessionId } = req.query;
+
+        if (!eventId || !email) {
+            return res.status(400).json({
+                success: false,
+                message: "Event ID and email address are required.",
+            });
+        }
+
+        const result = await searchNonAcmEvolvexParticipant({
+            eventId,
+            email,
+            sessionId: sessionId || null,
+        });
+
+        if (!result.success) {
+            return res.status(400).json(result);
+        }
+
+        return res.status(200).json(result);
+    } catch (error) {
+        console.error("Search Non-ACM member error:", error);
+        return res.status(500).json({
+            success: false,
+            message: error.message || "Failed to verify Non-ACM email.",
+        });
+    }
+};
+
+
+/*
+ * Verify & mark attendance for a Non-ACM EvolveX participant via manual Gmail fallback (Admin + Scanner).
+ */
+export const verifyNonAcmCheckIn = async (req, res) => {
+    try {
+        const { eventId, email, sessionId } = req.body;
+
+        if (!eventId || !email) {
+            return res.status(400).json({
+                success: false,
+                message: "Event ID and email address are required.",
+            });
+        }
+
+        const result = await processNonAcmEvolvexCheckIn({
+            eventId,
+            email,
+            sessionId: sessionId || null,
+            checkInMethod: "manual",
+        });
+
+        if (!result.success) {
+            return res.status(400).json(result);
+        }
+
+        return res.status(200).json(result);
+    } catch (error) {
+        console.error("Verify Non-ACM Check-In error:", error);
+        return res.status(500).json({
+            success: false,
+            message: error.message || "Failed to process Non-ACM check-in.",
         });
     }
 };
