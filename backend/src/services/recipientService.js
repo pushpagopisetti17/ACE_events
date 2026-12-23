@@ -16,6 +16,8 @@ import sheets from "../config/googleSheets.js";
 
 import { extractGoogleId } from "../utils/eventHelpers.js";
 
+import { getAllEvolvexRegistrations } from "../config/externalDbs.js";
+
 
 // --------------------------------------------------
 // Normalize field names
@@ -364,6 +366,88 @@ export const getRecipients = async ({
             emailStatus: "Pending",
             rowNumber: index + 2,
         }));
+    }
+
+    // Handle EvolveX Registration Database source (read-only, includes spot/offline registrations)
+    if (resolvedSource === "evolvexDb" || resolvedSource === "evolvex" || resolvedSource === "database") {
+        if (!process.env.EVENT_REGISTRATIONS_MONGO_URI) {
+            throw new Error("EvolveX registration database is not configured.");
+        }
+
+        const rawRegs = await getAllEvolvexRegistrations();
+        if (!rawRegs.length) {
+            return [];
+        }
+
+        const INVALID_STATUS_RE = /^(invalid|cancelled|canceled|rejected|failed|pending|unpaid|refunded|expired|revoked|blocked|incomplete)$/i;
+        const UTR_RE = /^\d{12}$/;
+
+        const byAceId = new Map();
+        const byRegNo = new Map();
+        const byEmail = new Map();
+        const participants = [];
+
+        for (const reg of rawRegs) {
+            const email = String(reg.email || "").trim().toLowerCase();
+            if (!email || !isValidEmail(email)) continue;
+            if (reg.declarationConfirmed === false) continue;
+
+            const regStatus = String(reg.registrationStatus ?? reg.status ?? "").trim();
+            const payStatus = String(reg.paymentStatus ?? "").trim();
+            if ((regStatus && INVALID_STATUS_RE.test(regStatus)) || (payStatus && INVALID_STATUS_RE.test(payStatus))) {
+                continue;
+            }
+
+            const isAcm = reg.isAcmMember === true;
+            const normAceId = normalizeAceIdValue(reg.acmId);
+            const regNo = String(reg.registrationNumber || "").trim().toUpperCase();
+
+            if (isAcm) {
+                if (!normAceId) continue;
+                if (byAceId.has(normAceId) || byEmail.has(email)) continue;
+
+                const idx = participants.length;
+                participants.push({
+                    participantId: normAceId,
+                    aceId: normAceId,
+                    memberType: "ace",
+                    name: String(reg.name || "").trim() || email.split("@")[0],
+                    email,
+                    branch: String(reg.branch || "").trim(),
+                    registrationNumber: regNo,
+                    emailStatus: reg.emailStatus || "Pending",
+                });
+                byAceId.set(normAceId, idx);
+                byEmail.set(email, idx);
+            } else {
+                if (reg.isAcmMember !== false) continue;
+                const paymentMode = String(reg.paymentMode || "").trim();
+                if (!["Online", "Offline"].includes(paymentMode)) continue;
+                if (paymentMode === "Online") {
+                    const utr = String(reg.utrId || "").trim();
+                    if (utr && !UTR_RE.test(utr)) continue;
+                }
+
+                if ((regNo && byRegNo.has(regNo)) || byEmail.has(email)) continue;
+
+                const idx = participants.length;
+                participants.push({
+                    participantId: email,
+                    aceId: null,
+                    memberType: "non-ace",
+                    name: String(reg.name || "").trim() || email.split("@")[0],
+                    email,
+                    branch: String(reg.branch || "").trim(),
+                    registrationNumber: regNo,
+                    qrToken: reg.qrToken ? String(reg.qrToken).trim() : null,
+                    emailStatus: reg.emailStatus || "Pending",
+                });
+                if (regNo) byRegNo.set(regNo, idx);
+                byEmail.set(email, idx);
+            }
+        }
+
+        return participants;
     }
 
     // Check-In participant files are validated with the lighter

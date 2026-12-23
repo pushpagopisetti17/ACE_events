@@ -313,7 +313,7 @@ const eventSchema = new mongoose.Schema(
 
     participantSource: {
         type: String,
-        enum: ["csv", "excel", "googleSheet"],
+        enum: ["csv", "excel", "googleSheet", "evolvexDb"],
         default: null,
     },
 

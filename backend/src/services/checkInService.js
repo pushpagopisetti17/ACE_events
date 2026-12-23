@@ -1260,10 +1260,12 @@ export const createCheckInsForParticipants = async ({
         created: [],
         updated: [],
         existing: [],
+        removed: 0,
         failed: [],
     };
 
     const seenAceIds = new Set();
+    const seenRegNos = new Set();
     const seenEmails = new Set();
     const configuredSessions = event.checkIn?.sessions || [];
     const requiredAttendance = event.checkIn?.attendanceRequired ?? 75;
@@ -1283,11 +1285,13 @@ export const createCheckInsForParticipants = async ({
     const byAceId = new Map();
     const byEmail = new Map();
     const byParticipantId = new Map();
+    const usedQrTokens = new Set();
 
     const indexExisting = (doc) => {
         const pid = String(doc.participantId || "").trim();
         const normAce = normalizeAceIdValue(doc.aceId);
         const normEmail = String(doc.email || "").trim().toLowerCase();
+        if (doc.qrToken) usedQrTokens.add(String(doc.qrToken).trim());
         if (pid) byParticipantId.set(pid.toUpperCase(), doc);
         if (normAce) {
             byAceId.set(normAce, doc);
@@ -1307,6 +1311,7 @@ export const createCheckInsForParticipants = async ({
     const bulkOps = [];
     const createdPlaceholders = [];
     const updatedPlaceholders = [];
+    const matchedExistingIds = new Set();
 
     for (const rawParticipant of participants) {
         try {
@@ -1323,19 +1328,21 @@ export const createCheckInsForParticipants = async ({
                 : rawParticipant;
 
             const identity = getParticipantIdentity(participant);
+            const regNo = String(participant?.registrationNumber || "").trim().toUpperCase();
 
             // Batch-level dedupe:
             //   - ACM members are keyed primarily by normalized ACM ID (handles same ACM ID with different emails).
-            //   - Non-ACM rows sharing an email with an already-processed ACM or non-ACM row are reused.
+            //   - Non-ACM members are deduplicated by EvolveX registration number and normalized email.
             if (identity.aceId && seenAceIds.has(identity.aceId)) {
                 results.existing.push({ participantId: identity.participantId, email: normalizedEmail });
                 continue;
             }
-            if (identity.memberType === "non-ace" && normalizedEmail && seenEmails.has(normalizedEmail)) {
+            if (identity.memberType === "non-ace" && ((regNo && seenRegNos.has(regNo)) || (normalizedEmail && seenEmails.has(normalizedEmail)))) {
                 results.existing.push({ participantId: identity.participantId, email: normalizedEmail });
                 continue;
             }
             if (identity.aceId) seenAceIds.add(identity.aceId);
+            if (regNo) seenRegNos.add(regNo);
             if (normalizedEmail) seenEmails.add(normalizedEmail);
 
             // O(1) lookup against preloaded existing records (prioritize ACM ID over email)
@@ -1346,6 +1353,7 @@ export const createCheckInsForParticipants = async ({
                 null;
 
             if (existing) {
+                if (existing._id) matchedExistingIds.add(String(existing._id));
                 const updates = {};
                 const incomingName = String(participant.name || "").trim();
 
@@ -1361,7 +1369,7 @@ export const createCheckInsForParticipants = async ({
                     updates.memberType = "ace";
                 }
 
-                if (incomingName && !String(existing.name || "").trim()) {
+                if (incomingName && incomingName !== String(existing.name || "").trim()) {
                     updates.name = incomingName;
                 }
                 if (normalizedEmail && !String(existing.email || "").trim()) {
@@ -1410,6 +1418,16 @@ export const createCheckInsForParticipants = async ({
                 method: "qr",
             }));
 
+            const candidateNonAceToken =
+                identity.memberType === "non-ace" && participant?.qrToken
+                    ? String(participant.qrToken).trim()
+                    : "";
+            const resolvedQrToken =
+                candidateNonAceToken && !usedQrTokens.has(candidateNonAceToken)
+                    ? candidateNonAceToken
+                    : generateQrToken();
+            usedQrTokens.add(resolvedQrToken);
+
             const newDoc = {
                 eventId: event._id,
                 participantId: identity.participantId,
@@ -1417,7 +1435,7 @@ export const createCheckInsForParticipants = async ({
                 memberType: identity.memberType,
                 name: incomingName || normalizedEmail.split("@")[0],
                 email: normalizedEmail,
-                qrToken: generateQrToken(),
+                qrToken: resolvedQrToken,
                 sessions,
                 totalSessions: sessions.length,
                 attendedSessions: 0,
@@ -1442,12 +1460,36 @@ export const createCheckInsForParticipants = async ({
         }
     }
 
+    // Prune stale un-attended CheckIn records that are no longer in the initialized participant list
+    // so Check-In Records always mirror Initialize Participants (never deleting anyone with attendance).
+    let staleDeleteCount = 0;
+    for (const doc of existingDocs) {
+        if (!doc?._id || matchedExistingIds.has(String(doc._id))) continue;
+        const hasAttendance =
+            (doc.attendedSessions || 0) > 0 ||
+            (Array.isArray(doc.sessions) && doc.sessions.some((s) => s.checkedIn === true));
+        if (!hasAttendance) {
+            bulkOps.push({
+                deleteOne: {
+                    filter: {
+                        _id: doc._id,
+                        eventId: event._id,
+                        attendedSessions: 0,
+                        "sessions.checkedIn": { $ne: true },
+                    },
+                },
+            });
+            staleDeleteCount++;
+        }
+    }
+
     if (bulkOps.length > 0) {
         if (typeof CheckIn.bulkWrite === "function") {
             try {
                 await CheckIn.bulkWrite(bulkOps, { ordered: false });
                 results.created.push(...createdPlaceholders);
                 results.updated.push(...updatedPlaceholders);
+                results.removed = staleDeleteCount;
             } catch (bulkErr) {
                 // Gracefully classify any rare E11000 duplicate-key races as existing
                 const writeErrors = bulkErr?.writeErrors || [];
@@ -1468,6 +1510,7 @@ export const createCheckInsForParticipants = async ({
                     }
                 }
                 results.updated.push(...updatedPlaceholders);
+                results.removed = staleDeleteCount;
             }
         } else {
             // Fallback for test stubs that only mock CheckIn.create / findByIdAndUpdate
@@ -1482,6 +1525,9 @@ export const createCheckInsForParticipants = async ({
                         { new: true }
                     );
                     results.updated.push(updated);
+                } else if (op.deleteOne && typeof CheckIn.deleteOne === "function") {
+                    await CheckIn.deleteOne(op.deleteOne.filter);
+                    results.removed++;
                 }
             }
         }

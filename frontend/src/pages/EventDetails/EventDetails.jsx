@@ -831,7 +831,7 @@ function EventDetails() {
         }
     };
 
-    const handleInitializeCheckIn = async () => {
+    const handleInitializeCheckIn = async (sourceOverride = null) => {
         if (initializingCheckIn) return;
         if (!checkInEnabled) {
             toast.error("Please enable Check-In and save configuration first.");
@@ -843,24 +843,26 @@ function EventDetails() {
             return;
         }
 
+        const activeSource = typeof sourceOverride === "string" ? sourceOverride : checkInParticipantSource;
+
         try {
             setInitializingCheckIn(true);
             setCheckInInitResult(null);
 
             let data;
-            if (checkInParticipantSource === "csv" || checkInParticipantSource === "excel") {
+            if (activeSource === "csv" || activeSource === "excel") {
                 if (!checkInInitFile) {
-                    toast.error(`Please select a ${checkInParticipantSource.toUpperCase()} file to initialize.`);
+                    toast.error(`Please select a ${activeSource.toUpperCase()} file to initialize.`);
                     setInitializingCheckIn(false);
                     return;
                 }
                 const formData = new FormData();
                 formData.append("file", checkInInitFile);
-                formData.append("source", checkInParticipantSource);
+                formData.append("source", activeSource);
                 data = formData;
             } else {
                 data = {
-                    source: checkInParticipantSource,
+                    source: activeSource,
                 };
             }
 
@@ -1226,6 +1228,7 @@ function EventDetails() {
                                             <option value="csv">CSV File</option>
                                             <option value="excel">Excel File (.xlsx, .xls)</option>
                                             <option value="googleSheet">Google Sheet / Form</option>
+                                            <option value="evolvexDb">EvolveX Registration Database</option>
                                         </select>
                                     </div>
 
@@ -1421,12 +1424,34 @@ function EventDetails() {
                                     </p>
                                 )}
 
-                                <Button
-                                    onClick={handleInitializeCheckIn}
-                                    disabled={initializingCheckIn || !checkInEnabled || checkInSessions.length === 0}
-                                >
-                                    {initializingCheckIn ? "Initializing Participants..." : "Initialize Check-In Records"}
-                                </Button>
+                                {checkInParticipantSource === "evolvexDb" && (
+                                    <p className="helper-text">
+                                        Participants will be fetched directly from the connected EvolveX registration database (including latest on-spot registrations).
+                                    </p>
+                                )}
+
+                                <div style={{ display: "flex", gap: "12px", flexWrap: "wrap", alignItems: "center" }}>
+                                    <Button
+                                        onClick={() => handleInitializeCheckIn()}
+                                        disabled={initializingCheckIn || !checkInEnabled || checkInSessions.length === 0}
+                                    >
+                                        {initializingCheckIn
+                                            ? "Loading Participants..."
+                                            : checkInParticipantSource === "evolvexDb"
+                                            ? "Fetch from EvolveX Database"
+                                            : "Initialize Check-In Records"}
+                                    </Button>
+
+                                    {/evolv?ex|evovlex/i.test(event?.eventName || "") && checkInParticipantSource !== "evolvexDb" && (
+                                        <Button
+                                            variant="secondary"
+                                            onClick={() => handleInitializeCheckIn("evolvexDb")}
+                                            disabled={initializingCheckIn || !checkInEnabled || checkInSessions.length === 0}
+                                        >
+                                            {initializingCheckIn ? "Fetching..." : "Fetch from EvolveX Database"}
+                                        </Button>
+                                    )}
+                                </div>
 
                                 {checkInInitResult && (
                                     <div className="init-results-card">

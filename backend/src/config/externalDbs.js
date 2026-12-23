@@ -253,3 +253,17 @@ export const getEvolvexAcmIdByEmailMap = async () => {
     }
     return map;
 };
+
+/**
+ * Read-only fetch of all registrations from evovlex_real_registrations
+ * (used when initializing/syncing EvolveX participants directly from the database).
+ */
+export const getAllEvolvexRegistrations = async () => {
+    const conn = await getEventRegistrationsConnection();
+    const db = conn.db;
+    return db
+        .collection(EVOLVEX_COLLECTION_NAME)
+        .find({})
+        .sort({ registeredAt: 1, createdAt: 1 })
+        .toArray();
+};

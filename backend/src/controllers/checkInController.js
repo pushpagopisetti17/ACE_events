@@ -54,12 +54,13 @@ export const initializeCheckIn = async (req, res) => {
         /*
          * Get the participant source.
          *
-         * CSV / Excel come through multipart upload.
-         * Google Sheet comes from event/source configuration.
+         * Allow explicit req.body.source (e.g., admin switching between
+         * Excel upload and Fetch from EvolveX Database in Step 2) to override
+         * the saved default source.
          */
         const source =
-            event.checkIn?.participantSource ||
-            req.body?.source;
+            req.body?.source ||
+            event.checkIn?.participantSource;
 
         const sourceConfig =
             event.checkIn?.sourceConfig ||
