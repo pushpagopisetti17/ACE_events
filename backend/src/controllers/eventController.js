@@ -261,6 +261,7 @@ const getAllEvents = async (req, res, next) => {
 };
 
 const updateEvent = async (req, res, next) => {
+    let eventSaved = false;
     try {
         const { id } = req.params;
 
@@ -350,15 +351,22 @@ const updateEvent = async (req, res, next) => {
         if (req.file) {
             event.template.url = req.file.path;
             event.template.publicId = req.file.filename;
+            event.markModified("template");
         } else if (req.body.removeTemplate === "true" || req.body.removeTemplate === true) {
             event.template.url = "";
             event.template.publicId = "";
+            event.markModified("template");
         }
 
         await event.save();
+        eventSaved = true;
 
-        if (req.file && oldTemplate?.publicId) {
-            await deleteImage(oldTemplate.publicId);
+        if (req.file && oldTemplate?.publicId && oldTemplate.publicId !== req.file.filename) {
+            try {
+                await deleteImage(oldTemplate.publicId);
+            } catch (delErr) {
+                console.warn("Failed to delete previous template image:", delErr.message);
+            }
         } else if ((req.body.removeTemplate === "true" || req.body.removeTemplate === true) && oldTemplate?.publicId) {
             try {
                 await deleteImage(oldTemplate.publicId);
@@ -375,8 +383,12 @@ const updateEvent = async (req, res, next) => {
             event: normalized,
         });
     } catch (error) {
-        if (req.file?.filename) {
-            await deleteImage(req.file.filename);
+        if (!eventSaved && req.file?.filename) {
+            try {
+                await deleteImage(req.file.filename);
+            } catch (delErr) {
+                console.warn("Failed to rollback uploaded template image:", delErr.message);
+            }
         }
         next(error);
     }
